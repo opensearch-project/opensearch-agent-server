@@ -40,13 +40,33 @@ Usage::
 from __future__ import annotations
 
 import threading
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import httpx
 
 from utils.logging_helpers import get_logger, log_debug_event
 
 logger = get_logger(__name__)
+
+# Token visible to ``OboAuth()`` constructed while ``initial_obo_token`` is
+# active.  Agent factories start the MCP client and discover tools at creation
+# time, so the token must exist before the orchestrator can call
+# ``set_token()``.  The constructor reads it synchronously on the calling
+# thread and stores it in the lock-protected field, so the MCP background
+# thread (which does not inherit ContextVars) still sees it.
+_initial_token: ContextVar[str | None] = ContextVar("obo_initial_token", default=None)
+
+
+@contextmanager
+def initial_obo_token(token: str | None) -> Iterator[None]:
+    """Scope *token* as the initial token of any ``OboAuth`` created inside."""
+    reset_token = _initial_token.set(token)
+    try:
+        yield
+    finally:
+        _initial_token.reset(reset_token)
 
 
 class OboAuth(httpx.Auth):
@@ -59,7 +79,7 @@ class OboAuth(httpx.Auth):
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._token: str | None = None
+        self._token: str | None = _initial_token.get()
 
     def set_token(self, token: str | None) -> None:
         """Set the OBO token.  Called by the orchestrator before each run."""

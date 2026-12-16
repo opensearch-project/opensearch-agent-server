@@ -13,10 +13,13 @@ httpx.Request objects locally; no network is performed.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+
 import httpx
 import pytest
 
-from utils.obo_context import OboAuth
+from utils.obo_context import OboAuth, initial_obo_token
 
 pytestmark = pytest.mark.unit
 
@@ -83,3 +86,34 @@ class TestAsyncAuthFlow:
         gen = auth.async_auth_flow(req)
         out = await gen.__anext__()
         assert "Authorization" not in out.headers
+
+
+class TestInitialTokenScope:
+    def test_auth_created_in_scope_is_seeded(self):
+        with initial_obo_token("scoped"):
+            auth = OboAuth()
+        assert auth.get_token() == "scoped"
+
+    def test_scope_reset_after_exit_and_on_error(self):
+        with pytest.raises(RuntimeError):
+            with initial_obo_token("scoped"):
+                raise RuntimeError("boom")
+        assert OboAuth().get_token() is None
+
+    def test_seeded_token_reaches_background_thread(self):
+        with initial_obo_token("bg"):
+            auth = OboAuth()
+        seen: list[str | None] = []
+        t = threading.Thread(target=lambda: seen.append(auth.get_token()))
+        t.start()
+        t.join()
+        assert seen == ["bg"]
+
+    async def test_concurrent_scopes_are_isolated(self):
+        async def make(tok: str) -> str | None:
+            with initial_obo_token(tok):
+                await asyncio.sleep(0.01)
+                return OboAuth().get_token()
+
+        results = await asyncio.gather(*(make(f"t{i}") for i in range(10)))
+        assert results == [f"t{i}" for i in range(10)]
