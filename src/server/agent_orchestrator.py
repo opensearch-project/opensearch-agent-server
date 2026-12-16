@@ -28,6 +28,7 @@ from strands import Agent as StrandsAgentCore
 from agents.context_management import apply_context_management
 from orchestrator.router import PageContextRouter
 from utils.logging_helpers import get_logger, log_debug_event, log_info_event
+from utils.obo_context import initial_obo_token
 
 logger = get_logger(__name__)
 
@@ -210,8 +211,11 @@ class AgentOrchestrator:
                 f"Available: {list(self._agent_factories)}"
             )
 
-        # Per-request agent creation ensures credential isolation across concurrent tenants
-        strands_agent = factory_info["factory"]()
+        # Per-request agent creation ensures credential isolation across concurrent tenants.
+        # The token must be in scope before the factory starts the MCP client.
+        token = _extract_bearer_token(headers)
+        with initial_obo_token(token):
+            strands_agent = factory_info["factory"]()
         agui_agent = AGUIStrandsAgent(
             agent=strands_agent,
             name=agent_name,
@@ -224,7 +228,6 @@ class AgentOrchestrator:
             agui_agent._agents_by_thread
         )
 
-        token = _extract_bearer_token(headers)
         obo_auth = getattr(strands_agent, "_obo_auth", None)
         if obo_auth is not None:
             obo_auth.set_token(token)
@@ -280,9 +283,10 @@ class AgentOrchestrator:
                 f"Available: {list(self._agent_factories)}"
             )
 
-        agent = factory_info["factory"]()
-
         token = _extract_bearer_token(headers)
+        with initial_obo_token(token):
+            agent = factory_info["factory"]()
+
         obo_auth = getattr(agent, "_obo_auth", None)
         if obo_auth is not None:
             obo_auth.set_token(token)

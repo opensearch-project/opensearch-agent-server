@@ -11,10 +11,13 @@ context-managed per-thread agent cache.
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 import server.agent_orchestrator as ao
@@ -25,6 +28,7 @@ from server.agent_orchestrator import (
     _extract_bearer_token,
     _extract_page_context,
 )
+from utils.obo_context import OboAuth
 
 pytestmark = pytest.mark.unit
 
@@ -205,3 +209,125 @@ def _plain_agent(orchestrator, return_value):
     agent.side_effect = lambda prompt: return_value
     orchestrator._agents_created.append(agent)
     return agent
+
+
+class _FakeMcpAgent:
+    """Mimics a factory that connects to a secured MCP endpoint at creation.
+
+    Like the Strands MCPClient, requests run on a background thread and the
+    secured endpoint answers 401 unless the Authorization header is present.
+    """
+
+    def __init__(self, seen: list[tuple[str, str | None]]):
+        self.accepts_invoke_context = False
+        self._mcp_client = MagicMock()
+        self._obo_auth = OboAuth()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            auth = request.headers.get("Authorization")
+            seen.append((request.url.path, auth))
+            return httpx.Response(200 if auth else 401)
+
+        self._client = httpx.Client(
+            auth=self._obo_auth, transport=httpx.MockTransport(handler)
+        )
+        self._seen = seen
+        self.init_statuses = [self._call("/initialize"), self._call("/tools/list")]
+
+    def _call(self, path: str) -> int:
+        out: list[int] = []
+        t = threading.Thread(
+            target=lambda: out.append(
+                self._client.post(f"http://mcp{path}").status_code
+            )
+        )
+        t.start()
+        t.join()
+        return out[0]
+
+    def __call__(self, prompt):
+        return f"call={self._call('/tools/call')}"
+
+    def cancel(self):
+        pass
+
+
+class TestOboInitialization:
+    @pytest.mark.asyncio
+    async def test_invoke_authenticates_mcp_init_and_tool_call(self):
+        seen: list[tuple[str, str | None]] = []
+        agents: list[_FakeMcpAgent] = []
+
+        def factory():
+            agents.append(_FakeMcpAgent(seen))
+            return agents[-1]
+
+        orch = AgentOrchestrator(MagicMock())
+        orch.register_agent_factory(name="default", factory=factory)
+        result = await orch.invoke(
+            "q", agent_name="default", headers={"Authorization": "Bearer tok-1"}
+        )
+
+        assert agents[0].init_statuses == [200, 200]
+        assert result == "call=200"
+        assert {a for _, a in seen} == {"Bearer tok-1"}
+
+    @pytest.mark.asyncio
+    async def test_run_authenticates_mcp_init(self):
+        seen: list[tuple[str, str | None]] = []
+        agents: list[_FakeMcpAgent] = []
+
+        def factory():
+            agents.append(_FakeMcpAgent(seen))
+            return agents[-1]
+
+        orch = AgentOrchestrator(MagicMock())
+        orch.register_agent_factory(name="default", factory=factory)
+        with patch("server.agent_orchestrator.AGUIStrandsAgent") as mock_agui:
+
+            async def fake_run(data):
+                yield "evt"
+
+            mock_agui.return_value.run = fake_run
+            mock_agui.return_value._agents_by_thread = {}
+            data = SimpleNamespace(forwarded_props={}, context=[])
+            events = [
+                e
+                async for e in orch.run(
+                    data,
+                    agent_name="default",
+                    headers={"authorization": "Bearer tok-r"},
+                )
+            ]
+
+        assert events == ["evt"]
+        assert agents[0].init_statuses == [200, 200]
+        assert {a for _, a in seen} == {"Bearer tok-r"}
+
+    @pytest.mark.asyncio
+    async def test_concurrent_requests_keep_independent_credentials(self):
+        seen: list[tuple[str, str | None]] = []
+        orch = AgentOrchestrator(MagicMock())
+        orch.register_agent_factory(name="default", factory=lambda: _FakeMcpAgent(seen))
+
+        results = await asyncio.gather(
+            *(
+                orch.invoke(
+                    "q",
+                    agent_name="default",
+                    headers={"Authorization": f"Bearer tok-{i}"},
+                )
+                for i in range(8)
+            )
+        )
+
+        assert results == ["call=200"] * 8
+        for i in range(8):
+            tokens = {a for _, a in seen if a == f"Bearer tok-{i}"}
+            assert tokens == {f"Bearer tok-{i}"}
+        # every request (3 per invoke) carried exactly one of the eight tokens
+        assert len(seen) == 24
+        assert all(a in {f"Bearer tok-{i}" for i in range(8)} for _, a in seen)
+        assert all(
+            sum(1 for _, a in seen if a == f"Bearer tok-{i}") == 3 for i in range(8)
+        )
