@@ -11,9 +11,11 @@
 - `/invoke` `context` (structured input forwarded to the agent) and `response_format` (opt-in ml-commons `inference_results` envelope) request fields
 - `template_fill` generation strategy for `agentic_search`: fills a registered search template's Mustache parameters and renders them via `_render/template`, selected by passing `context.template_id`
 - `multi_template_fill` generation strategy for `agentic_search`: pass several candidate templates as `context.template_ids` and one forced tool call both chooses a template and fills its parameters. Candidates are filtered to the request's index and capped; a request naming only one template still uses `template_fill`
+- Server-side run limits `AG_UI_MAX_RUN_TIMEOUT_SECONDS` (default 600) and `AG_UI_MAX_TOOL_CALLS_PER_RUN` (default 50), applied to `/runs` and `/invoke`. A run that reaches the tool-call limit stops with a `TOOL_CALL_LIMIT_EXCEEDED` error (`422` on `/invoke`) (#181)
 
 ### Changed
 - Drop the `reason` field from the `agentic_search` free-DSL output. It was decoded on every request and only logged, never used to build the query; removing it cuts free-DSL generation latency substantially with no accuracy change
+- `/invoke` lowers a `timeout` above `AG_UI_MAX_RUN_TIMEOUT_SECONDS` to that maximum and rejects a `timeout` that is not a positive number with `400`. `/runs` streams now stop at `AG_UI_MAX_RUN_TIMEOUT_SECONDS` (default 600s) with a `RUN_TIMEOUT` error event; before, they ran until the 1800s stream wait limit (#181)
 
 ### Fixed
 - Bundled skills (`ppl-reference`) are now included in the pip wheel — previously only available from git clones

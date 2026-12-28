@@ -14,6 +14,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from server.ag_ui_app import app, get_orchestrator
+from server.config import ServerConfig
+from server.run_limits import ToolCallLimitExceededError
 
 pytestmark = pytest.mark.unit
 
@@ -247,3 +249,85 @@ class TestInvokeEndpoint:
         assert body["status"] == "success"
         assert body["response"] == "This is the agent response."
         assert "inference_results" not in body
+
+
+class TestInvokeRunLimits:
+    """POST /invoke applies the server's run limits."""
+
+    @pytest.fixture
+    def limited_config(self):
+        """Swap in a config with a small run timeout for the request."""
+        original = app.state.config
+        app.state.config = ServerConfig(max_run_timeout_seconds=30)
+        yield app.state.config
+        app.state.config = original
+
+    def test_timeout_above_max_is_clamped(self, client, mock_orchestrator):
+        response = client.post("/invoke", json={"query": "hi", "timeout": 86400})
+
+        assert response.status_code == 200
+        assert mock_orchestrator.invoke.call_args.kwargs["timeout"] == 600.0
+
+    def test_configured_max_caps_timeout(
+        self, client, mock_orchestrator, limited_config
+    ):
+        response = client.post("/invoke", json={"query": "hi", "timeout": 100})
+
+        assert response.status_code == 200
+        assert mock_orchestrator.invoke.call_args.kwargs["timeout"] == 30.0
+
+    def test_configured_max_is_default_timeout(
+        self, client, mock_orchestrator, limited_config
+    ):
+        response = client.post("/invoke", json={"query": "hi"})
+
+        assert response.status_code == 200
+        assert mock_orchestrator.invoke.call_args.kwargs["timeout"] == 30.0
+
+    def test_null_timeout_uses_max(self, client, mock_orchestrator):
+        response = client.post("/invoke", json={"query": "hi", "timeout": None})
+
+        assert response.status_code == 200
+        assert mock_orchestrator.invoke.call_args.kwargs["timeout"] == 600.0
+
+    @pytest.mark.parametrize("bad", [0, -5, "600", True, [], {"s": 1}])
+    def test_invalid_timeout_returns_400(self, client, mock_orchestrator, bad):
+        response = client.post("/invoke", json={"query": "hi", "timeout": bad})
+
+        assert response.status_code == 400
+        body = response.json()
+        assert body["error_type"] == "ValidationError"
+        assert "timeout" in body["error"]
+        mock_orchestrator.invoke.assert_not_called()
+
+    def test_non_finite_timeout_returns_400(self, client, mock_orchestrator):
+        # Python's json module accepts NaN/Infinity literals.
+        response = client.post(
+            "/invoke",
+            content='{"query": "hi", "timeout": Infinity}',
+            headers={"content-type": "application/json"},
+        )
+
+        assert response.status_code == 400
+        mock_orchestrator.invoke.assert_not_called()
+
+    def test_tool_call_limit_returns_422(self, client, mock_orchestrator):
+        mock_orchestrator.invoke = AsyncMock(side_effect=ToolCallLimitExceededError(50))
+
+        response = client.post("/invoke", json={"query": "hi"})
+
+        assert response.status_code == 422
+        body = response.json()
+        assert body["status"] == "error"
+        assert body["error_type"] == "ToolCallLimitExceeded"
+        assert "limit of 50 tool calls" in body["error"]
+
+    def test_huge_integer_timeout_is_clamped(self, client, mock_orchestrator):
+        response = client.post(
+            "/invoke",
+            content='{"query": "hi", "timeout": 1' + "0" * 400 + "}",
+            headers={"content-type": "application/json"},
+        )
+
+        assert response.status_code == 200
+        assert mock_orchestrator.invoke.call_args.kwargs["timeout"] == 600.0

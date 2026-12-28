@@ -35,6 +35,21 @@ DEFAULT_MAX_REQUEST_BODY_BYTES: int = 5 * 1024 * 1024
 DEFAULT_MAX_TOOL_RESULT_BYTES: int = 256 * 1024
 """Default maximum size in bytes (256 KiB) for a single client-returned tool result."""
 
+# Default per-run limits (see server.run_limits)
+DEFAULT_MAX_RUN_TIMEOUT_SECONDS: float = 600.0
+"""Default maximum wall-clock time for one agent run (seconds).
+
+Caps the ``timeout`` a caller sends to ``/invoke`` and bounds every ``/runs``
+stream. Set via AG_UI_MAX_RUN_TIMEOUT_SECONDS.
+"""
+
+DEFAULT_MAX_TOOL_CALLS_PER_RUN: int = 50
+"""Default maximum number of tool calls one agent run may make.
+
+When a run asks for more, the extra calls are cancelled and the run stops with
+an error. Set via AG_UI_MAX_TOOL_CALLS_PER_RUN.
+"""
+
 # Default CORS configuration
 DEFAULT_CORS_METHODS: list[str] = ["GET", "POST", "OPTIONS"]
 """Default CORS allowed HTTP methods."""

@@ -113,7 +113,24 @@ AG_UI_LOG_LEVEL=INFO
 # NOTE: setting this disables the default location — include it explicitly
 # if you still want those skills loaded.
 # AG_UI_SKILL_PATHS=/path/to/skills-a:/path/to/skills-b
+
+# Optional: per-run limits (defaults shown)
+# AG_UI_MAX_RUN_TIMEOUT_SECONDS=600
+# AG_UI_MAX_TOOL_CALLS_PER_RUN=50
 ```
+
+### Run limits
+
+The operator, not the caller, decides how long one agent run may take and how many tools it may call. Both limits are enforced by the server for runs through `POST /runs` (AG-UI streaming) and `POST /invoke`:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `AG_UI_MAX_RUN_TIMEOUT_SECONDS` | `600` | Maximum wall-clock time for one run, in seconds. |
+| `AG_UI_MAX_TOOL_CALLS_PER_RUN` | `50` | Maximum tool calls one run may make. |
+
+**Run time.** `/invoke` accepts an optional `timeout` in seconds. A `timeout` above the maximum is lowered to the maximum, not rejected, so existing clients keep working; an omitted `timeout` uses the maximum. A `timeout` that is not a positive number (for example `0`, `-5`, `"600"` or `true`) returns `400`. A run that does not finish in time returns `408` from `/invoke`, and on `/runs` the stream ends with a `RUN_ERROR` event with code `RUN_TIMEOUT`. On `/invoke` the agent runs in a worker thread, so a tool call already in progress at the deadline may still finish in the background after the `408`. The existing `/runs` stream limits still apply too: `AG_UI_MAX_GENERATOR_WAIT_TIME` (default 1800s) and `AG_UI_MAX_CONSECUTIVE_TIMEOUTS` (default 1800 checks of 0.1s, so 180s without any event). Keep `AG_UI_MAX_RUN_TIMEOUT_SECONDS` below `AG_UI_MAX_GENERATOR_WAIT_TIME`, or the stream ends at the wait limit without a `RUN_TIMEOUT` event; the server logs a startup warning when it is not. ART runs can take longer than 600s; raise `AG_UI_MAX_RUN_TIMEOUT_SECONDS` for them (`.env.example` sets 1740).
+
+**Tool calls.** When a run asks for more tool calls than the limit, the extra calls are cancelled and the agent stops instead of running until the timeout. `/invoke` returns `422` with `"error_type": "ToolCallLimitExceeded"`, and on `/runs` the stream ends with a `RUN_ERROR` event with code `TOOL_CALL_LIMIT_EXCEEDED` instead of `RUN_FINISHED`. The count covers the tool calls of the agent that handles the request. A tool that runs its own sub-agent (such as the ART hypothesis, evaluation and user-behavior agents) counts as one call, and that sub-agent's own tool calls are not counted; they are bounded by the run time limit only.
 
 ### Loading additional skills
 

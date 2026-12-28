@@ -20,14 +20,31 @@ import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
-from ag_ui.core import RunAgentInput
+from ag_ui.core import EventType, RunAgentInput
 from ag_ui_strands import StrandsAgent as AGUIStrandsAgent
 from ag_ui_strands.config import StrandsAgentConfig
 from strands import Agent as StrandsAgentCore
+from strands.hooks import HookRegistry
 
 from agents.context_management import apply_context_management
 from orchestrator.router import PageContextRouter
-from utils.logging_helpers import get_logger, log_debug_event, log_info_event
+from server.run_limits import (
+    RUN_TIMEOUT_ERROR_CODE,
+    TOOL_CALL_LIMIT_ERROR_CODE,
+    RunLimits,
+    ToolCallLimiter,
+    ToolCallLimitExceededError,
+    resolve_run_timeout,
+    run_timeout_message,
+    tool_call_limit_message,
+)
+from server.utils import create_error_event
+from utils.logging_helpers import (
+    get_logger,
+    log_debug_event,
+    log_info_event,
+    log_warning_event,
+)
 
 logger = get_logger(__name__)
 
@@ -131,11 +148,17 @@ class AgentOrchestrator:
     the agent's auth instance.  The token is stored behind a
     ``threading.Lock``, so it is visible to the MCP client's background
     thread where httpx requests are actually executed.
+
+    Every run, streaming or not, is bound by the operator's
+    :class:`~server.run_limits.RunLimits` (run time and tool calls).
     """
 
-    def __init__(self, router: PageContextRouter) -> None:
+    def __init__(
+        self, router: PageContextRouter, limits: RunLimits | None = None
+    ) -> None:
         self._agent_factories: dict[str, dict[str, Any]] = {}
         self._router = router
+        self._limits = limits if limits is not None else RunLimits()
 
     def register_agent_factory(
         self,
@@ -212,11 +235,15 @@ class AgentOrchestrator:
 
         # Per-request agent creation ensures credential isolation across concurrent tenants
         strands_agent = factory_info["factory"]()
+        # ag_ui_strands drops the template agent's hooks when it builds the
+        # per-thread agent, so the limiter goes through its ``hooks`` argument.
+        limiter = ToolCallLimiter(self._limits.max_tool_calls_per_run)
         agui_agent = AGUIStrandsAgent(
             agent=strands_agent,
             name=agent_name,
             description=factory_info["description"],
             config=factory_info["config"],
+            hooks=[limiter],
         )
         # AGUIStrandsAgent rebuilds each per-thread Agent with conversation_manager/hooks
         # dropped, so re-apply context management as those per-thread agents are inserted (#138).
@@ -229,23 +256,68 @@ class AgentOrchestrator:
         if obo_auth is not None:
             obo_auth.set_token(token)
 
+        timeout = self._limits.max_run_timeout_seconds
+        deadline = asyncio.get_running_loop().time() + timeout
+        events = agui_agent.run(input_data)
         try:
-            async for event in agui_agent.run(input_data):
+            while True:
+                try:
+                    async with asyncio.timeout_at(deadline) as run_deadline:
+                        event = await anext(events)
+                except StopAsyncIteration:
+                    break
+                except TimeoutError:
+                    # A TimeoutError raised by the agent itself is not ours to
+                    # translate; only the run deadline is a RUN_TIMEOUT.
+                    if not run_deadline.expired():
+                        raise
+                    log_warning_event(
+                        logger,
+                        f"Run for agent '{agent_name}' stopped after {timeout}s",
+                        "orchestrator.run_timeout",
+                        agent_name=agent_name,
+                        timeout=timeout,
+                    )
+                    yield create_error_event(
+                        message=run_timeout_message(timeout),
+                        code=RUN_TIMEOUT_ERROR_CODE,
+                    )
+                    break
+                if limiter.exceeded and event.type == EventType.RUN_FINISHED:
+                    # The limiter stopped the event loop, so ag_ui_strands ends
+                    # the run normally; report it as the error it is.
+                    log_warning_event(
+                        logger,
+                        f"Run for agent '{agent_name}' stopped at "
+                        f"{limiter.max_calls} tool calls",
+                        "orchestrator.tool_call_limit_exceeded",
+                        agent_name=agent_name,
+                        max_tool_calls=limiter.max_calls,
+                        requested_tool_calls=limiter.calls,
+                    )
+                    yield create_error_event(
+                        message=tool_call_limit_message(limiter.max_calls),
+                        code=TOOL_CALL_LIMIT_ERROR_CODE,
+                    )
+                    continue
                 yield event
         finally:
-            mcp_client = getattr(strands_agent, "_mcp_client", None)
-            if mcp_client is not None:
-                try:
-                    mcp_client.stop()
-                except Exception:
-                    pass
+            try:
+                await events.aclose()
+            finally:
+                mcp_client = getattr(strands_agent, "_mcp_client", None)
+                if mcp_client is not None:
+                    try:
+                        mcp_client.stop()
+                    except Exception:
+                        pass
 
     async def invoke(
         self,
         prompt: str | list[dict],
         agent_name: str | None = None,
         headers: dict[str, str] | None = None,
-        timeout: float = 600,
+        timeout: float | None = None,
         context: dict[str, Any] | None = None,
     ) -> str:
         """Invoke an agent synchronously and return the final response.
@@ -257,7 +329,8 @@ class AgentOrchestrator:
             prompt: String query or message list for the Strands Agent.
             agent_name: Explicit agent name. If ``None``, uses the default agent.
             headers: Optional HTTP headers forwarded from the request.
-            timeout: Maximum seconds to wait for the agent to complete.
+            timeout: Maximum seconds to wait for the agent to complete. ``None``
+                uses ``max_run_timeout_seconds``; a larger value is lowered to it.
             context: Optional structured input forwarded verbatim to agents that
                 declare ``accepts_invoke_context`` (e.g. DSL generation, which
                 reads ``index_name`` from it). Ordinary Strands agents ignore it.
@@ -268,7 +341,12 @@ class AgentOrchestrator:
         Raises:
             RuntimeError: If no agent factory is registered with the given name.
             TimeoutError: If the agent does not complete within the timeout.
+            ToolCallLimitExceededError: If the run asked for more than
+                ``max_tool_calls_per_run`` tool calls.
+            ValueError: If ``timeout`` is not a positive number.
         """
+        requested_timeout = timeout
+        timeout = resolve_run_timeout(timeout, self._limits.max_run_timeout_seconds)
 
         if agent_name is None:
             agent_name = self._router.route(None).name
@@ -282,6 +360,13 @@ class AgentOrchestrator:
 
         agent = factory_info["factory"]()
 
+        # Only Strands agents have a hook registry; other invoke-only agents
+        # (e.g. agentic_search) make a fixed number of model calls.
+        limiter = ToolCallLimiter(self._limits.max_tool_calls_per_run)
+        hooks = getattr(agent, "hooks", None)
+        if isinstance(hooks, HookRegistry):
+            hooks.add_hook(limiter)
+
         token = _extract_bearer_token(headers)
         obo_auth = getattr(agent, "_obo_auth", None)
         if obo_auth is not None:
@@ -293,6 +378,7 @@ class AgentOrchestrator:
             "orchestrator.invoke",
             agent_name=agent_name,
             timeout=timeout,
+            requested_timeout=requested_timeout,
         )
 
         # Context-aware agents (e.g. DSL generation) opt in to receive the
@@ -304,15 +390,31 @@ class AgentOrchestrator:
             call = lambda: agent(prompt)  # noqa: E731
 
         try:
-            result = await asyncio.wait_for(
-                asyncio.to_thread(call),
-                timeout=timeout,
-            )
+            async with asyncio.timeout(timeout) as invoke_deadline:
+                result = await asyncio.to_thread(call)
+            if limiter.exceeded:
+                log_warning_event(
+                    logger,
+                    f"Invoke of agent '{agent_name}' stopped at "
+                    f"{limiter.max_calls} tool calls",
+                    "orchestrator.tool_call_limit_exceeded",
+                    agent_name=agent_name,
+                    max_tool_calls=limiter.max_calls,
+                    requested_tool_calls=limiter.calls,
+                )
+                raise ToolCallLimitExceededError(limiter.max_calls)
             # Only a missing result is empty; falsey-but-valid values (0, False)
             # are still stringified.
             return str(result) if result is not None else ""
         except TimeoutError:
-            agent.cancel()
+            # A TimeoutError raised by the agent itself keeps its own message.
+            if not invoke_deadline.expired():
+                raise
+            # Invoke-only agents (e.g. agentic_search) have no cancel(); without
+            # this check the timeout surfaced as a 500 AttributeError.
+            cancel = getattr(agent, "cancel", None)
+            if callable(cancel):
+                cancel()
             raise TimeoutError(
                 f"Agent '{agent_name}' did not complete within {timeout}s."
             )
