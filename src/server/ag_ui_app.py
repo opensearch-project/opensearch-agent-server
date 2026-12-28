@@ -73,6 +73,11 @@ from server.rate_limiting import (  # noqa: E402
 )
 from server.request_id_middleware import RequestIdMiddleware  # noqa: E402
 from server.response_formats import wrap_inference_results  # noqa: E402
+from server.run_limits import (  # noqa: E402
+    RunLimits,
+    ToolCallLimitExceededError,
+    resolve_run_timeout,
+)
 from server.run_routes import (  # noqa: E402
     _extract_auth_headers,
     cancel_run_route,
@@ -368,7 +373,9 @@ def create_app(config_override: ServerConfig | None = None) -> FastAPI:
         # Create orchestrator with agent factories.  Agents are created
         # per-request so that the caller's auth headers can be forwarded
         # to the MCP server (and ultimately to OpenSearch).
-        orchestrator = AgentOrchestrator(router)
+        orchestrator = AgentOrchestrator(
+            router, limits=RunLimits.from_config(config_resolved)
+        )
 
         # Build a shared config that injects AG-UI context into the user message
         # so the LLM is aware of the page the user is currently viewing.
@@ -705,7 +712,15 @@ async def invoke(
     query = body.get("query")
     messages = body.get("messages")
     agent_name = body.get("agent")
-    timeout = body.get("timeout", 600)
+    # The operator's max_run_timeout_seconds caps the caller's timeout; an
+    # omitted timeout uses the maximum.
+    config = getattr(request.app.state, "config", None) or get_config()
+    try:
+        timeout = resolve_run_timeout(
+            body.get("timeout"), config.max_run_timeout_seconds
+        )
+    except ValueError as e:
+        return _bad_request(str(e))
     # Generic extensions: `context` is structured input forwarded verbatim to
     # context-aware agents (e.g. DSL generation reads `index_name` from it);
     # `response_format` opts into the ml-commons inference_results envelope so an
@@ -756,6 +771,15 @@ async def invoke(
             content={
                 "error": str(e),
                 "error_type": "TimeoutError",
+                "status": "error",
+            },
+        )
+    except ToolCallLimitExceededError as e:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": str(e),
+                "error_type": "ToolCallLimitExceeded",
                 "status": "error",
             },
         )

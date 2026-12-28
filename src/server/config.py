@@ -41,6 +41,8 @@ from server.constants import (
     DEFAULT_MAX_EVENT_QUEUE_SIZE,
     DEFAULT_MAX_REQUEST_BODY_BYTES,
     DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_RUN_TIMEOUT_SECONDS,
+    DEFAULT_MAX_TOOL_CALLS_PER_RUN,
     DEFAULT_MESSAGE_LIMIT,
     DEFAULT_RATE_LIMIT_ENABLED,
     DEFAULT_RATE_LIMIT_PER_HOUR,
@@ -264,6 +266,24 @@ class ServerConfig(BaseSettings):
         default=DEFAULT_RETRY_MAX_TIMEOUT,
         ge=1.0,
         description="Maximum timeout for retry operations (seconds)",
+    )
+
+    # Per-run limits (set by the operator, not by callers)
+    max_run_timeout_seconds: float = Field(
+        default=DEFAULT_MAX_RUN_TIMEOUT_SECONDS,
+        gt=0,
+        allow_inf_nan=False,
+        description="Maximum wall-clock time for one agent run (seconds). "
+        "A larger /invoke 'timeout' is lowered to this value, and an /invoke "
+        "request without 'timeout' uses it. /runs streams stop with a "
+        "RUN_TIMEOUT error event once it is reached.",
+    )
+    max_tool_calls_per_run: int = Field(
+        default=DEFAULT_MAX_TOOL_CALLS_PER_RUN,
+        ge=1,
+        description="Maximum number of tool calls one agent run may make. "
+        "Further calls are cancelled and the run stops with a "
+        "TOOL_CALL_LIMIT_EXCEEDED error.",
     )
 
     # Authentication Configuration
@@ -528,6 +548,20 @@ def validate_config(config: ServerConfig) -> list[tuple[str, str]]:
                 "warning",
                 "Authentication enabled but persistence disabled. "
                 "Authorization checks will be skipped. This is insecure for production.",
+            )
+        )
+
+    # Warning: run timeout not below the /runs stream wait limit. The stream is
+    # then cut silently before the run can report RUN_TIMEOUT.
+    if config.max_run_timeout_seconds >= config.max_generator_wait_time:
+        issues.append(
+            (
+                "warning",
+                "AG_UI_MAX_RUN_TIMEOUT_SECONDS "
+                f"({config.max_run_timeout_seconds:g}s) is not below "
+                f"AG_UI_MAX_GENERATOR_WAIT_TIME ({config.max_generator_wait_time:g}s). "
+                "/runs streams will end at the wait limit without a RUN_TIMEOUT "
+                "error event. Raise AG_UI_MAX_GENERATOR_WAIT_TIME above the run timeout.",
             )
         )
 

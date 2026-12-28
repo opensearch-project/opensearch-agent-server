@@ -27,6 +27,8 @@ from server.constants import (
     DEFAULT_MAX_EVENT_QUEUE_SIZE,
     DEFAULT_MAX_REQUEST_BODY_BYTES,
     DEFAULT_MAX_RETRIES,
+    DEFAULT_MAX_RUN_TIMEOUT_SECONDS,
+    DEFAULT_MAX_TOOL_CALLS_PER_RUN,
     DEFAULT_MESSAGE_LIMIT,
     DEFAULT_RATE_LIMIT_ENABLED,
     DEFAULT_RATE_LIMIT_PER_HOUR,
@@ -285,3 +287,42 @@ class TestSingletonLifecycle:
 
         assert cfg1 is not cfg2
         assert cfg2.server_port == 9999
+
+
+class TestRunLimitSettings:
+    def test_defaults(self):
+        config = ServerConfig()
+        assert config.max_run_timeout_seconds == DEFAULT_MAX_RUN_TIMEOUT_SECONDS
+        assert config.max_tool_calls_per_run == DEFAULT_MAX_TOOL_CALLS_PER_RUN
+        assert DEFAULT_MAX_RUN_TIMEOUT_SECONDS == 600.0
+        assert DEFAULT_MAX_TOOL_CALLS_PER_RUN == 50
+
+    def test_env_overrides(self, monkeypatch):
+        monkeypatch.setenv("AG_UI_MAX_RUN_TIMEOUT_SECONDS", "120.5")
+        monkeypatch.setenv("AG_UI_MAX_TOOL_CALLS_PER_RUN", "10")
+        config = ServerConfig()
+        assert config.max_run_timeout_seconds == 120.5
+        assert config.max_tool_calls_per_run == 10
+
+    @pytest.mark.parametrize("bad", ["0", "-1", "nan", "inf", "abc"])
+    def test_invalid_max_run_timeout_rejected(self, monkeypatch, bad):
+        monkeypatch.setenv("AG_UI_MAX_RUN_TIMEOUT_SECONDS", bad)
+        with pytest.raises(ValidationError):
+            ServerConfig()
+
+    @pytest.mark.parametrize("bad", ["0", "-5", "1.5", "abc"])
+    def test_invalid_max_tool_calls_rejected(self, monkeypatch, bad):
+        monkeypatch.setenv("AG_UI_MAX_TOOL_CALLS_PER_RUN", bad)
+        with pytest.raises(ValidationError):
+            ServerConfig()
+
+    def test_run_timeout_at_stream_wait_limit_warns(self):
+        config = ServerConfig(
+            max_run_timeout_seconds=1800, max_generator_wait_time=1800
+        )
+        messages = [m for sev, m in validate_config(config) if sev == "warning"]
+        assert any("AG_UI_MAX_RUN_TIMEOUT_SECONDS" in m for m in messages)
+
+    def test_default_run_timeout_does_not_warn(self):
+        messages = [m for _, m in validate_config(ServerConfig())]
+        assert not any("AG_UI_MAX_RUN_TIMEOUT_SECONDS" in m for m in messages)
